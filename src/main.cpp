@@ -1,8 +1,14 @@
-// GMD Assistant v2 - Wave / Ship click assistant for Geode 5.x, GD 2.2081
+// GMD Assistant v2.0.1 - click assistant for Geode 5.x, GD 2.2081
 //
 // Input path in GD 2.2081: real taps arrive in GJBaseGameLayer::handleButton(down, button, isPlayer1).
 // We hook it to (a) measure the player's CPS and (b) swallow real taps while the assistant drives.
 // The assistant itself runs once per physics step from GJBaseGameLayer::processCommands.
+//
+// Features
+//  - Wave / Ship tabs: spam at the chosen CPS once the player taps fast enough (Req Cps),
+//    stops `Release` ms after the player stops tapping.
+//  - Assist tab: per game mode  Off / Assist (sound hint) / Auto (the mod plays, Wave + Ship only).
+//  - The whole level is indexed once when it starts (solid blocks, hazards, slopes) and used for look-ahead.
 
 #include <Geode/Geode.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
@@ -25,20 +31,50 @@
 
 using namespace geode::prelude;
 
-// ============================ Config ============================
+// ============================ Game modes ============================
 
 namespace {
+
+enum AMode { A_CUBE, A_SHIP, A_BALL, A_UFO, A_WAVE, A_ROBOT, A_SPIDER, A_SWING, A_COUNT };
+
+char const* const AMODE_NAMES[A_COUNT] = {"Cube", "Ship", "Ball", "UFO", "Wave", "Robot", "Spider", "Swing"};
+
+// Auto (the mod plays by itself) exists for these modes only; the others have Off / Assist.
+bool canAuto(int m) {
+	return m == A_SHIP || m == A_WAVE;
+}
+
+int currentAMode(PlayerObject* p) {
+	if (p->m_isShip) return A_SHIP;
+	if (p->m_isBird) return A_UFO;
+	if (p->m_isBall) return A_BALL;
+	if (p->m_isDart) return A_WAVE;
+	if (p->m_isRobot) return A_ROBOT;
+	if (p->m_isSpider) return A_SPIDER;
+	if (p->m_isSwing) return A_SWING;
+	return A_CUBE;
+}
+
+char const* assistName(int level) {
+	return level == 0 ? "Off" : (level == 1 ? "Assist" : "Auto");
+}
+
+// ============================ Config ============================
 
 struct Config {
 	bool waveOn = true;
 	float waveCps = 20.f;
 	float waveReq = 10.f;
-	bool waveFollow = false;    // follow tight corridors (off = straight spam at the starting height)
+	float waveRelease = 150.f;  // ms without a tap after which the spam stops
+	bool waveFollow = true;     // follow the corridor (read blocks / spikes)
 
 	bool shipOn = true;
 	float shipCps = 20.f;
 	float shipReq = 10.f;
+	float shipRelease = 150.f;  // ms without a tap after which the spam stops
 	float shipGain = 1.f;       // tuning of the straight-fly controller
+
+	int assist[A_COUNT] = {0, 0, 0, 0, 0, 0, 0, 0}; // 0 = Off, 1 = Assist, 2 = Auto
 
 	float tps = 240.f;          // game speed relative to 240 TPS
 	int input = 0;              // 0 = P1, 1 = P2, 2 = both
@@ -52,14 +88,21 @@ void loadCfg() {
 	CFG.waveOn = m->getSavedValue<bool>("wave-on", true);
 	CFG.waveCps = m->getSavedValue<float>("wave-cps", 20.f);
 	CFG.waveReq = m->getSavedValue<float>("wave-req", 10.f);
-	CFG.waveFollow = m->getSavedValue<bool>("wave-follow2", false);
+	CFG.waveRelease = m->getSavedValue<float>("wave-release", 150.f);
+	CFG.waveFollow = m->getSavedValue<bool>("wave-follow", true);
 	CFG.shipOn = m->getSavedValue<bool>("ship-on", true);
 	CFG.shipCps = m->getSavedValue<float>("ship-cps", 20.f);
 	CFG.shipReq = m->getSavedValue<float>("ship-req", 10.f);
+	CFG.shipRelease = m->getSavedValue<float>("ship-release", 150.f);
 	CFG.shipGain = m->getSavedValue<float>("ship-gain", 1.f);
 	CFG.tps = m->getSavedValue<float>("tps", 240.f);
 	CFG.input = m->getSavedValue<int>("input", 0);
 	CFG.hotkey = m->getSavedValue<std::string>("hotkey", "F8");
+	for (int i = 0; i < A_COUNT; i++) {
+		int v = m->getSavedValue<int>(fmt::format("assist-{}", i), 0);
+		if (v < 0 || v > 2 || (v == 2 && !canAuto(i))) v = canAuto(i) ? 0 : (v > 0 ? 1 : 0);
+		CFG.assist[i] = v;
+	}
 }
 
 void ensureCfg() {
@@ -73,14 +116,19 @@ void saveCfg() {
 	m->setSavedValue<bool>("wave-on", CFG.waveOn);
 	m->setSavedValue<float>("wave-cps", CFG.waveCps);
 	m->setSavedValue<float>("wave-req", CFG.waveReq);
-	m->setSavedValue<bool>("wave-follow2", CFG.waveFollow);
+	m->setSavedValue<float>("wave-release", CFG.waveRelease);
+	m->setSavedValue<bool>("wave-follow", CFG.waveFollow);
 	m->setSavedValue<bool>("ship-on", CFG.shipOn);
 	m->setSavedValue<float>("ship-cps", CFG.shipCps);
 	m->setSavedValue<float>("ship-req", CFG.shipReq);
+	m->setSavedValue<float>("ship-release", CFG.shipRelease);
 	m->setSavedValue<float>("ship-gain", CFG.shipGain);
 	m->setSavedValue<float>("tps", CFG.tps);
 	m->setSavedValue<int>("input", CFG.input);
 	m->setSavedValue<std::string>("hotkey", CFG.hotkey);
+	for (int i = 0; i < A_COUNT; i++) {
+		m->setSavedValue<int>(fmt::format("assist-{}", i), CFG.assist[i]);
+	}
 }
 
 float parseNum(std::string const& s, float def, float lo, float hi) {
@@ -104,6 +152,9 @@ struct State {
 	bool injecting = false;           // true while WE call handleButton
 	bool injDown = false;             // current injected state
 	int mode = 0;                     // 1 = wave, 2 = ship
+	bool autoRun = false;             // the current run is Auto (not the tap-triggered spam)
+	bool autoWanted = false;          // Assist tab says Auto for the current game mode
+	double pauseUntil = -1.0;         // the player grabbed the controls during Auto
 
 	double phase = 0.0;               // time since assist start
 	long periodIdx = -1;
@@ -111,6 +162,11 @@ struct State {
 	float targetY = 0.f;
 	float prevY = 0.f;
 	float integ = 0.f;
+
+	// sound hints
+	double lastBeep = -100.0;
+	int hintDir = 0;
+	GameObject* latchObj = nullptr;
 
 	std::string status = "Idle";
 	double statusT = 0.0;
@@ -121,9 +177,14 @@ struct State {
 		assisting = false;
 		injDown = false;
 		mode = 0;
+		autoRun = false;
+		autoWanted = false;
+		pauseUntil = -1.0;
 		phase = 0.0;
 		periodIdx = -1;
 		integ = 0.f;
+		hintDir = 0;
+		latchObj = nullptr;
 		status = "Idle";
 	}
 };
@@ -137,20 +198,28 @@ bool isPlay(GJBaseGameLayer* l) {
 	return l && l == static_cast<GJBaseGameLayer*>(PlayLayer::get());
 }
 
-// ============================ Level reading (wave corridor) ============================
+// ============================ Level analysis ============================
+// The whole level is indexed once when it starts: every solid block, hazard and slope,
+// sorted by x, so that look-ahead queries around the player are cheap.
 
 struct Solid {
 	GameObject* obj;
 	float x;
 };
-std::vector<Solid> g_cache;           // solid / hazard / slope objects sorted by x
+std::vector<Solid> g_cache;
 GJBaseGameLayer* g_cacheOwner = nullptr;
 unsigned g_cacheCount = 0;
+unsigned g_lvlHazards = 0;
+unsigned g_lvlSolids = 0;
+float g_lvlLength = 0.f;
 
 void clearCache() {
 	g_cache.clear();
 	g_cacheOwner = nullptr;
 	g_cacheCount = 0;
+	g_lvlHazards = 0;
+	g_lvlSolids = 0;
+	g_lvlLength = 0.f;
 }
 
 void ensureCache(GJBaseGameLayer* l) {
@@ -164,7 +233,11 @@ void ensureCache(GJBaseGameLayer* l) {
 		if (!o) continue;
 		auto t = o->m_objectType;
 		if (t == GameObjectType::Solid || t == GameObjectType::Hazard || t == GameObjectType::Slope) {
-			g_cache.push_back({o, o->getPositionX()});
+			float x = o->getPositionX();
+			g_cache.push_back({o, x});
+			if (t == GameObjectType::Hazard) g_lvlHazards++;
+			else g_lvlSolids++;
+			g_lvlLength = std::max(g_lvlLength, x);
 		}
 	}
 	std::sort(g_cache.begin(), g_cache.end(), [](Solid const& a, Solid const& b) { return a.x < b.x; });
@@ -191,14 +264,33 @@ bool corridorTarget(GJBaseGameLayer* l, float px, float py, float v, float& out)
 	float lo0, hi0, lo1, hi1;
 	bool a = gapAt(px, py, lo0, hi0);
 	bool b = gapAt(px + 0.18f * v, py, lo1, hi1);
-	// only tight passages count as a corridor; an open area must not pull the wave around
-	if (a && hi0 - lo0 > 150.f) a = false;
-	if (b && hi1 - lo1 > 150.f) b = false;
 	if (a && b) out = 0.4f * (lo0 + hi0) * 0.5f + 0.6f * (lo1 + hi1) * 0.5f;
 	else if (a) out = (lo0 + hi0) * 0.5f;
 	else if (b) out = (lo1 + hi1) * 0.5f;
 	else return false;
 	return true;
+}
+
+// Nearest obstacle in the player's lane ahead of him (used by the cube / ball style hints).
+// below / above: how far under / over the player's centre an object may be to count as "in the lane".
+GameObject* laneObstacle(float px, float py, float ahead, float below, float above, float& dist) {
+	GameObject* best = nullptr;
+	float bestD = 1e9f;
+	auto it = std::lower_bound(g_cache.begin(), g_cache.end(), px - 60.f,
+		[](Solid const& s, float v) { return s.x < v; });
+	for (; it != g_cache.end() && it->x <= px + ahead + 120.f; ++it) {
+		auto const& r = it->obj->getObjectRect();
+		if (r.getMaxX() < px + 10.f) continue;
+		if (r.getMaxY() < py - below || r.getMinY() > py + above) continue;
+		float d = r.getMinX() - (px + 15.f);
+		if (d < -10.f || d > ahead) continue;
+		if (d < bestD) {
+			bestD = d;
+			best = it->obj;
+		}
+	}
+	dist = bestD;
+	return best;
 }
 
 // ============================ Input injection ============================
@@ -220,6 +312,7 @@ void inject(GJBaseGameLayer* l, bool down) {
 void stopAssist(GJBaseGameLayer* l, char const* why) {
 	if (ST.assisting) {
 		ST.assisting = false;
+		ST.autoRun = false;
 		inject(l, false);
 		if (ST.held) sendButton(l, true, true); // hand control back to the real finger
 		ST.presses.clear();
@@ -236,27 +329,89 @@ char const* speedName(float spd) {
 	return "4x";
 }
 
-// ============================ The assistant ============================
+// ============================ Sound hints (Assist) ============================
 
-void assistTick(GJBaseGameLayer* l, float dt) {
-	ensureCfg();
-	ST.now += dt;
-	while (!ST.presses.empty() && ST.now - ST.presses.front() > 1.0) ST.presses.pop_front();
+void beep(bool high) {
+	if (ST.now - ST.lastBeep < 0.12) return;
+	ST.lastBeep = ST.now;
+	FMODAudioEngine::sharedEngine()->playEffect("counter003.ogg", high ? 1.25f : 0.8f, 1.f, 1.f);
+}
 
-	auto p = l->m_player1;
-	bool alive = p && !p->m_isDead && dt > 0.f;
-	bool wave = alive && p->m_isDart && CFG.waveOn;
-	bool ship = alive && p->m_isShip && CFG.shipOn;
+// Tells the player WHEN to act. high pitch = press / hold more, low pitch = release / go down.
+void hintTick(GJBaseGameLayer* l, PlayerObject* p, int am) {
+	if (ST.assisting) return; // the spam / Auto is already driving
+	float px = p->getPositionX();
+	float py = p->getPositionY();
+	float v = 346.2f * p->m_playerSpeed;
+
+	switch (am) {
+		case A_SHIP:
+		case A_UFO:
+		case A_WAVE: {
+			// follow the free corridor: beep when the vertical direction that is needed changes
+			float target;
+			if (!corridorTarget(l, px, py, v, target)) {
+				ST.hintDir = 0;
+				setStatus(fmt::format("Assist {}: no corridor", AMODE_NAMES[am]));
+				break;
+			}
+			float err = target - py;
+			if (p->m_isUpsideDown) err = -err;
+			int dir = err > 24.f ? 1 : (err < -24.f ? -1 : 0);
+			if (dir != 0 && dir != ST.hintDir && ST.now - ST.lastBeep > 0.25) beep(dir > 0);
+			ST.hintDir = dir;
+			setStatus(fmt::format("Assist {}: {}", AMODE_NAMES[am], dir > 0 ? "hold" : (dir < 0 ? "release" : "ok")));
+			break;
+		}
+		case A_CUBE:
+		case A_ROBOT: {
+			// jump a bit before a spike / wall in the lane
+			setStatus(fmt::format("Assist {}", AMODE_NAMES[am]));
+			if (!p->m_isOnGround) break;
+			float d;
+			auto o = laneObstacle(px, py, v * 0.6f, 12.f, 24.f, d);
+			if (!o || o == ST.latchObj) break;
+			auto const& r = o->getObjectRect();
+			float jumpLen = v * 0.386f;                                   // how far one jump carries
+			float w = std::min(r.getMaxX() - r.getMinX(), 60.f);          // obstacle width
+			float dTake = std::max(jumpLen * 0.5f - w * 0.5f, 8.f);       // peak of the jump over the obstacle
+			if (d <= dTake) {
+				beep(true);
+				ST.latchObj = o;
+			}
+			break;
+		}
+		default: {
+			// Ball / Spider / Swing: one tap flips gravity, so beep before an obstacle on the current side
+			setStatus(fmt::format("Assist {}", AMODE_NAMES[am]));
+			float d;
+			auto o = laneObstacle(px, py, v * 0.25f, 14.f, 14.f, d);
+			if (!o || o == ST.latchObj) break;
+			if (d <= v * 0.15f) {
+				beep(true);
+				ST.latchObj = o;
+			}
+			break;
+		}
+	}
+}
+
+// ============================ The assistant (spam / Auto) ============================
+
+void driveTick(GJBaseGameLayer* l, PlayerObject* p, float dt, bool autoOn) {
+	bool wave = p->m_isDart && (autoOn || CFG.waveOn);
+	bool ship = p->m_isShip && (autoOn || CFG.shipOn);
 	if (!wave && !ship) {
 		stopAssist(l, "Idle");
 		return;
 	}
 
 	int mode = wave ? 1 : 2;
-	if (ST.assisting && ST.mode != mode) stopAssist(l, "Idle");
+	if (ST.assisting && (ST.mode != mode || ST.autoRun != autoOn)) stopAssist(l, "Idle");
 
 	float req = std::clamp(wave ? CFG.waveReq : CFG.shipReq, 1.f, 100.f);
 	float outCps = std::clamp(wave ? CFG.waveCps : CFG.shipCps, 1.f, 100.f);
+	double releaseSec = std::clamp(wave ? CFG.waveRelease : CFG.shipRelease, 20.f, 1000.f) / 1000.0;
 
 	// CPS of the real player over a short window
 	float win = std::clamp(3.f / req, 0.5f, 1.f);
@@ -265,7 +420,12 @@ void assistTick(GJBaseGameLayer* l, float dt) {
 	float realCps = static_cast<float>(n) / win;
 
 	if (!ST.assisting) {
-		if (realCps < req) {
+		if (autoOn) {
+			if (ST.now < ST.pauseUntil) {
+				setStatus("Player control");
+				return;
+			}
+		} else if (realCps < req) {
 			if (ST.now - ST.statusT > 0.15) {
 				ST.statusT = ST.now;
 				setStatus(fmt::format("Waiting {:.0f}/{:.0f} CPS", realCps, req));
@@ -273,6 +433,7 @@ void assistTick(GJBaseGameLayer* l, float dt) {
 			return;
 		}
 		ST.assisting = true;
+		ST.autoRun = autoOn;
 		ST.mode = mode;
 		ST.phase = 0.0;
 		ST.periodIdx = -1;
@@ -281,13 +442,18 @@ void assistTick(GJBaseGameLayer* l, float dt) {
 		ST.integ = 0.f;
 		// Keep assisted attempts out of normal progress (same flag the editor playtest uses).
 		l->m_isTestMode = true;
+	} else if (autoOn) {
+		// Auto: the player can grab the controls by tapping, Auto comes back after a short pause
+		if (ST.now < ST.pauseUntil) {
+			stopAssist(l, "Player control");
+			return;
+		}
 	} else {
-		// The player can always take over: stop tapping or hold the button.
-		double idleLimit = std::max(0.35, 2.5 / req);
-		bool idle = ST.now - ST.lastPress > idleLimit;
+		// Spam: stops `Release` ms after the last tap, or when the player holds / slows down a lot
+		bool idle = ST.now - ST.lastPress > releaseSec;
 		bool longHold = ST.held && (ST.now - ST.holdStart > 0.4);
 		if (idle || longHold || realCps < req * 0.5f) {
-			stopAssist(l, idle ? "Idle" : "Player took over");
+			stopAssist(l, idle ? "Released" : "Player took over");
 			return;
 		}
 	}
@@ -307,30 +473,58 @@ void assistTick(GJBaseGameLayer* l, float dt) {
 			// net vertical movement of that period points at the middle of the free gap.
 			float target = ST.targetY;
 			bool follow = false;
-			if (CFG.waveFollow) follow = corridorTarget(l, p->getPositionX(), y, v, target);
+			if (CFG.waveFollow || autoOn) follow = corridorTarget(l, p->getPositionX(), y, v, target);
 			float maxMove = v * static_cast<float>(T);
 			float u = std::clamp(0.6f * (target - y) / maxMove, -1.f, 1.f);
 			if (p->m_isUpsideDown) u = -u; // flipped gravity: holding moves the wave down
 			ST.duty = std::clamp(0.5f + 0.5f * u, 0.1f, 0.9f);
-			setStatus(fmt::format("Wave {} {:.0f} CPS {}", speedName(p->m_playerSpeed), outCps,
-				follow ? "corridor" : "straight"));
+			setStatus(fmt::format("{}Wave {} {:.0f} CPS {}", autoOn ? "Auto " : "", speedName(p->m_playerSpeed),
+				outCps, follow ? "corridor" : "hold-Y"));
 		} else {
-			// SHIP straight fly: PD + slow integral on the height where the assist started.
+			// SHIP straight fly: PD + slow integral on the starting height
+			// (Auto also aims for the middle of a free corridor when the level has one).
+			float target = ST.targetY;
+			if (autoOn) {
+				float ct;
+				if (corridorTarget(l, p->getPositionX(), y, v, ct)) target = ct;
+			}
 			float vest = (y - ST.prevY) / static_cast<float>(T);
 			ST.prevY = y;
-			float err = ST.targetY - y;
+			float err = target - y;
 			if (p->m_isUpsideDown) { err = -err; vest = -vest; }
 			bool mini = p->m_vehicleSize < 1.f;
 			float g = CFG.shipGain * (mini ? 1.25f : 1.f);
 			ST.integ = std::clamp(ST.integ + err * static_cast<float>(T) * 0.004f, -0.3f, 0.3f);
 			ST.duty = std::clamp(0.4f + g * (0.01f * err - 0.0015f * vest) + ST.integ, 0.05f, 0.95f);
-			setStatus(fmt::format("Ship {} {} straight-fly {:.0f} CPS", mini ? "mini" : "normal",
-				speedName(p->m_playerSpeed), outCps));
+			setStatus(fmt::format("{}Ship {} {} straight-fly {:.0f} CPS", autoOn ? "Auto " : "",
+				mini ? "mini" : "normal", speedName(p->m_playerSpeed), outCps));
 		}
 	}
 
 	double frac = ST.phase / T - static_cast<double>(idx);
 	inject(l, frac < ST.duty);
+}
+
+void assistTick(GJBaseGameLayer* l, float dt) {
+	ensureCfg();
+	ST.now += dt;
+	while (!ST.presses.empty() && ST.now - ST.presses.front() > 1.0) ST.presses.pop_front();
+
+	auto p = l->m_player1;
+	if (!p || p->m_isDead || dt <= 0.f) {
+		ST.autoWanted = false;
+		stopAssist(l, "Idle");
+		return;
+	}
+	ensureCache(l); // analyse the whole level (done once per level)
+
+	int am = currentAMode(p);
+	int lvl = CFG.assist[am];
+	bool autoOn = lvl == 2 && canAuto(am);
+	ST.autoWanted = autoOn;
+
+	driveTick(l, p, dt, autoOn);
+	if (lvl == 1) hintTick(l, p, am);
 }
 
 } // namespace
@@ -354,6 +548,7 @@ class $modify(AssistGJBGL, GJBaseGameLayer) {
 			ST.lastPress = ST.now;
 			ST.held = true;
 			ST.holdStart = ST.now;
+			if (ST.autoWanted) ST.pauseUntil = ST.now + 0.8; // the player grabs the controls from Auto
 		} else {
 			ST.held = false;
 		}
@@ -393,7 +588,8 @@ class AssistantPopup : public Popup {
 protected:
 	CCNode* m_content = nullptr;
 	CCLabelBMFont* m_status = nullptr;
-	ButtonSprite* m_tabSpr[3] = {nullptr, nullptr, nullptr};
+	CCLabelBMFont* m_levelLabel = nullptr;
+	ButtonSprite* m_tabSpr[4] = {nullptr, nullptr, nullptr, nullptr};
 
 	static char const* inputName() {
 		return CFG.input == 0 ? "Input: P1" : (CFG.input == 1 ? "Input: P2" : "Input: Both");
@@ -431,9 +627,29 @@ protected:
 		menu->addChild(t);
 	}
 
+	// one game mode of the Assist tab: its name, and under it the Off / Assist / Auto button
+	void addAssistCell(CCMenu* menu, int m, float cx, float y) {
+		auto lbl = CCLabelBMFont::create(AMODE_NAMES[m], "bigFont.fnt");
+		lbl->setScale(0.4f);
+		lbl->setPosition({cx, y + 14.f});
+		m_content->addChild(lbl);
+
+		auto spr = ButtonSprite::create(assistName(CFG.assist[m]), 80, true, "bigFont.fnt", "GJ_button_04.png", 24.f, 0.5f);
+		auto btn = CCMenuItemExt::createSpriteExtra(spr, [spr, m](CCObject*) {
+			int levels = canAuto(m) ? 3 : 2;
+			CFG.assist[m] = (CFG.assist[m] + 1) % levels;
+			spr->setString(assistName(CFG.assist[m]));
+			saveCfg();
+		});
+		btn->setPosition({cx, y - 8.f});
+		menu->addChild(btn);
+	}
+
+	// tabs: 0 = Wave, 1 = Ship, 2 = Assist, 3 = Menu
 	void showTab(int i) {
 		m_content->removeAllChildren();
-		for (int k = 0; k < 3; k++) {
+		m_levelLabel = nullptr;
+		for (int k = 0; k < 4; k++) {
 			if (m_tabSpr[k]) m_tabSpr[k]->updateBGImage(k == i ? "GJ_button_01.png" : "GJ_button_04.png");
 		}
 
@@ -446,12 +662,26 @@ protected:
 			addToggle(menu, y0, "Enabled", &CFG.waveOn);
 			addNumber(y0 - 38.f, "Cps", &CFG.waveCps, 1.f, 100.f);
 			addNumber(y0 - 76.f, "Req Cps", &CFG.waveReq, 1.f, 100.f);
-			addToggle(menu, y0 - 114.f, "Follow tight gaps", &CFG.waveFollow);
+			addNumber(y0 - 114.f, "Release ms", &CFG.waveRelease, 20.f, 1000.f);
+			addToggle(menu, y0 - 152.f, "Follow corridor", &CFG.waveFollow);
 		} else if (i == 1) {
 			addToggle(menu, y0, "Enabled", &CFG.shipOn);
 			addNumber(y0 - 38.f, "Cps", &CFG.shipCps, 1.f, 100.f);
 			addNumber(y0 - 76.f, "Req Cps", &CFG.shipReq, 1.f, 100.f);
-			addNumber(y0 - 114.f, "Gain", &CFG.shipGain, 0.1f, 5.f);
+			addNumber(y0 - 114.f, "Release ms", &CFG.shipRelease, 20.f, 1000.f);
+			addNumber(y0 - 152.f, "Gain", &CFG.shipGain, 0.1f, 5.f);
+		} else if (i == 2) {
+			// two columns, four rows: every game mode with its Off / Assist / Auto button
+			float cx[2] = {m_size.width * 0.27f, m_size.width * 0.73f};
+			float rowY = m_size.height - 108.f;
+			for (int m = 0; m < A_COUNT; m++) {
+				addAssistCell(menu, m, cx[m % 2], rowY - 38.f * (m / 2));
+			}
+			m_levelLabel = CCLabelBMFont::create("", "chatFont.fnt");
+			m_levelLabel->setScale(0.55f);
+			m_levelLabel->setPosition({m_size.width / 2.f, 27.f});
+			m_content->addChild(m_levelLabel);
+			refresh(0.f);
 		} else {
 			addNumber(y0, "TPS", &CFG.tps, 1.f, 2000.f);
 
@@ -493,7 +723,7 @@ protected:
 	}
 
 	bool initPopup() {
-		if (!Popup::init(340.f, 260.f)) return false;
+		if (!Popup::init(360.f, 280.f)) return false;
 		this->setTitle("GMD Assistant");
 
 		m_content = CCNode::create();
@@ -501,17 +731,17 @@ protected:
 		m_content->setPosition({0.f, 0.f});
 		m_mainLayer->addChild(m_content);
 
-		char const* names[3] = {"Wave", "Ship", "Menu"};
-		for (int i = 0; i < 3; i++) {
+		char const* names[4] = {"Wave", "Ship", "Assist", "Menu"};
+		for (int i = 0; i < 4; i++) {
 			m_tabSpr[i] = ButtonSprite::create(names[i], 70, true, "bigFont.fnt", "GJ_button_04.png", 30.f, 0.6f);
 			auto b = CCMenuItemExt::createSpriteExtra(m_tabSpr[i], [this, i](CCObject*) { showTab(i); });
-			b->setPosition({m_size.width / 2.f + (i - 1) * 85.f, m_size.height - 55.f});
+			b->setPosition({m_size.width / 2.f + (i - 1.5f) * 78.f, m_size.height - 55.f});
 			m_buttonMenu->addChild(b);
 		}
 
 		m_status = CCLabelBMFont::create("Idle", "chatFont.fnt");
 		m_status->setScale(0.6f);
-		m_status->setPosition({m_size.width / 2.f, 16.f});
+		m_status->setPosition({m_size.width / 2.f, 14.f});
 		m_mainLayer->addChild(m_status);
 		this->schedule(schedule_selector(AssistantPopup::refresh), 0.2f);
 
@@ -521,6 +751,14 @@ protected:
 
 	void refresh(float) {
 		if (m_status) m_status->setString(ST.status.c_str());
+		if (m_levelLabel) {
+			if (g_cacheOwner) {
+				m_levelLabel->setString(fmt::format("Level analysed: {} hazards, {} blocks, length {:.0f}",
+					g_lvlHazards, g_lvlSolids, g_lvlLength).c_str());
+			} else {
+				m_levelLabel->setString("Level: open a level to analyse it");
+			}
+		}
 	}
 
 public:
