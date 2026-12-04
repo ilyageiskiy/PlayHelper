@@ -1,4 +1,4 @@
-// GMD Assistant v2.0.1 - click assistant for Geode 5.x, GD 2.2081
+// GMD Assistant v2.0.2 - click assistant for Geode 5.x, GD 2.2081
 //
 // Input path in GD 2.2081: real taps arrive in GJBaseGameLayer::handleButton(down, button, isPlayer1).
 // We hook it to (a) measure the player's CPS and (b) swallow real taps while the assistant drives.
@@ -7,7 +7,10 @@
 // Features
 //  - Wave / Ship tabs: spam at the chosen CPS once the player taps fast enough (Req Cps),
 //    stops `Release` ms after the player stops tapping.
-//  - Assist tab: per game mode  Off / Assist (sound hint) / Auto (the mod plays, Wave + Ship only).
+//  - Assist tab: per game mode  Off / Assist / Auto.
+//      Wave / Ship: Assist = sound hint, Auto = the mod steers the wave / ship.
+//      Other modes: Assist = input buffer (an early tap waits and is played at the right moment),
+//                   Auto = the mod taps by itself at the right moment.
 //  - The whole level is indexed once when it starts (solid blocks, hazards, slopes) and used for look-ahead.
 
 #include <Geode/Geode.hpp>
@@ -39,9 +42,9 @@ enum AMode { A_CUBE, A_SHIP, A_BALL, A_UFO, A_WAVE, A_ROBOT, A_SPIDER, A_SWING, 
 
 char const* const AMODE_NAMES[A_COUNT] = {"Cube", "Ship", "Ball", "UFO", "Wave", "Robot", "Spider", "Swing"};
 
-// Auto (the mod plays by itself) exists for these modes only; the others have Off / Assist.
-bool canAuto(int m) {
-	return m == A_SHIP || m == A_WAVE;
+// Auto (the mod plays by itself) exists for every game mode.
+bool canAuto(int) {
+	return true;
 }
 
 int currentAMode(PlayerObject* p) {
@@ -76,6 +79,7 @@ struct Config {
 
 	int assist[A_COUNT] = {0, 0, 0, 0, 0, 0, 0, 0}; // 0 = Off, 1 = Assist, 2 = Auto
 
+	float bufferMs = 250.f;     // input buffer: longest time an early tap is held (non Wave / Ship modes)
 	float tps = 240.f;          // game speed relative to 240 TPS
 	int input = 0;              // 0 = P1, 1 = P2, 2 = both
 	std::string hotkey = "F8";  // desktop only
@@ -95,6 +99,7 @@ void loadCfg() {
 	CFG.shipReq = m->getSavedValue<float>("ship-req", 10.f);
 	CFG.shipRelease = m->getSavedValue<float>("ship-release", 150.f);
 	CFG.shipGain = m->getSavedValue<float>("ship-gain", 1.f);
+	CFG.bufferMs = m->getSavedValue<float>("buffer-ms", 250.f);
 	CFG.tps = m->getSavedValue<float>("tps", 240.f);
 	CFG.input = m->getSavedValue<int>("input", 0);
 	CFG.hotkey = m->getSavedValue<std::string>("hotkey", "F8");
@@ -123,6 +128,7 @@ void saveCfg() {
 	m->setSavedValue<float>("ship-req", CFG.shipReq);
 	m->setSavedValue<float>("ship-release", CFG.shipRelease);
 	m->setSavedValue<float>("ship-gain", CFG.shipGain);
+	m->setSavedValue<float>("buffer-ms", CFG.bufferMs);
 	m->setSavedValue<float>("tps", CFG.tps);
 	m->setSavedValue<int>("input", CFG.input);
 	m->setSavedValue<std::string>("hotkey", CFG.hotkey);
@@ -163,6 +169,14 @@ struct State {
 	float prevY = 0.f;
 	float integ = 0.f;
 
+	// input buffer (Cube, Robot, UFO, Ball, Spider, Swing)
+	bool bufOn = false;               // buffer active for the current game mode
+	int bufTaps = 0;                  // real taps waiting to be played at the right moment
+	double bufSince = 0.0;            // when the oldest waiting tap arrived
+	double bufOffAt = -1.0;           // when the played tap is released again
+	bool bufSwallowUp = false;        // the matching release of a buffered tap is swallowed
+	GameObject* bufLatch = nullptr;   // obstacle the last tap was played for
+
 	// sound hints
 	double lastBeep = -100.0;
 	int hintDir = 0;
@@ -180,6 +194,11 @@ struct State {
 		autoRun = false;
 		autoWanted = false;
 		pauseUntil = -1.0;
+		bufOn = false;
+		bufTaps = 0;
+		bufSwallowUp = false;
+		bufOffAt = -1.0;
+		bufLatch = nullptr;
 		phase = 0.0;
 		periodIdx = -1;
 		integ = 0.f;
@@ -271,6 +290,27 @@ bool corridorTarget(GJBaseGameLayer* l, float px, float py, float v, float& out)
 	return true;
 }
 
+// Auto: the corridor that stays free along the next stretch of the path (intersection of the gaps
+// at several points ahead), so the wave / ship does not steer into a wall it only sees one step later.
+bool corridorAhead(GJBaseGameLayer* l, float px, float py, float v, float& out) {
+	ensureCache(l);
+	float lo = -1e9f, hi = 1e9f;
+	bool any = false;
+	for (int k = 0; k <= 4; k++) {
+		float lo1, hi1;
+		if (gapAt(px + 0.12f * v * k, py, lo1, hi1)) {
+			lo = std::max(lo, lo1);
+			hi = std::min(hi, hi1);
+			any = true;
+		}
+	}
+	if (any && hi > lo) {
+		out = 0.5f * (lo + hi);
+		return true;
+	}
+	return corridorTarget(l, px, py, v, out);
+}
+
 // Nearest obstacle in the player's lane ahead of him (used by the cube / ball style hints).
 // below / above: how far under / over the player's centre an object may be to count as "in the lane".
 GameObject* laneObstacle(float px, float py, float ahead, float below, float above, float& dist) {
@@ -327,6 +367,65 @@ char const* speedName(float spd) {
 	if (spd < 1.2f) return "2x";
 	if (spd < 1.45f) return "3x";
 	return "4x";
+}
+
+// ============================ Input buffer (Assist / Auto for Cube, Robot, UFO, Ball, Spider, Swing) ============================
+// An early tap is held and played when the obstacle reaches the right distance.
+// A late tap cannot be helped: it is played at once.
+
+// Is this the moment for one tap? ahead = false: nothing in the lane, so the tap can go at once.
+bool readyToTap(PlayerObject* p, int am, bool& ahead, GameObject*& obj) {
+	float px = p->getPositionX();
+	float py = p->getPositionY();
+	float v = 346.2f * p->m_playerSpeed;
+	float d = 0.f;
+	if (am == A_CUBE || am == A_ROBOT) {
+		obj = laneObstacle(px, py, v * 0.9f, 12.f, 24.f, d);
+		ahead = obj != nullptr;
+		if (!ahead) return true;
+		auto const& r = obj->getObjectRect();
+		float jumpLen = v * 0.386f;                             // how far one jump carries
+		float w = std::min(r.getMaxX() - r.getMinX(), 60.f);    // obstacle width
+		float dTake = std::max(jumpLen * 0.5f - w * 0.5f, 8.f); // jump peak is over the obstacle
+		return p->m_isOnGround && d <= dTake;
+	}
+	// UFO: a little earlier; Ball / Spider / Swing: one flip
+	float fireAt = am == A_UFO ? 0.2f : 0.15f;
+	obj = laneObstacle(px, py, v * 0.6f, 14.f, 14.f, d);
+	ahead = obj != nullptr;
+	if (!ahead) return true;
+	return d <= v * fireAt;
+}
+
+void bufferTick(GJBaseGameLayer* l, PlayerObject* p, int am, bool autoOn) {
+	if (ST.bufOffAt >= 0.0 && ST.now >= ST.bufOffAt) {
+		ST.bufOffAt = -1.0;
+		inject(l, false); // the played tap is released again
+	}
+	if (ST.injDown) return;
+
+	bool ahead = false;
+	GameObject* obj = nullptr;
+	bool ready = readyToTap(p, am, ahead, obj);
+	bool pending = ST.bufTaps > 0;
+	bool timedOut = pending && ST.now - ST.bufSince >= CFG.bufferMs / 1000.0;
+	bool fire = false;
+	if (pending) fire = !ahead || timedOut || (ready && obj != ST.bufLatch);
+	else if (autoOn) fire = ready && ahead && obj != ST.bufLatch;
+
+	if (!fire) {
+		if (pending) setStatus(fmt::format("Buffer {}: holding {} tap", AMODE_NAMES[am], ST.bufTaps));
+		else if (autoOn) setStatus(fmt::format("Auto {}", AMODE_NAMES[am]));
+		return;
+	}
+	if (pending) {
+		ST.bufTaps--;
+		if (ST.bufTaps > 0) ST.bufSince = ST.now;
+	}
+	if (ahead) ST.bufLatch = obj;
+	inject(l, true);
+	ST.bufOffAt = ST.now + 0.06;
+	setStatus(fmt::format("{} {}: tap", pending ? "Buffer" : "Auto", AMODE_NAMES[am]));
 }
 
 // ============================ Sound hints (Assist) ============================
@@ -473,7 +572,8 @@ void driveTick(GJBaseGameLayer* l, PlayerObject* p, float dt, bool autoOn) {
 			// net vertical movement of that period points at the middle of the free gap.
 			float target = ST.targetY;
 			bool follow = false;
-			if (CFG.waveFollow || autoOn) follow = corridorTarget(l, p->getPositionX(), y, v, target);
+			if (autoOn) follow = corridorAhead(l, p->getPositionX(), y, v, target);
+else if (CFG.waveFollow) follow = corridorTarget(l, p->getPositionX(), y, v, target);
 			float maxMove = v * static_cast<float>(T);
 			float u = std::clamp(0.6f * (target - y) / maxMove, -1.f, 1.f);
 			if (p->m_isUpsideDown) u = -u; // flipped gravity: holding moves the wave down
@@ -486,7 +586,7 @@ void driveTick(GJBaseGameLayer* l, PlayerObject* p, float dt, bool autoOn) {
 			float target = ST.targetY;
 			if (autoOn) {
 				float ct;
-				if (corridorTarget(l, p->getPositionX(), y, v, ct)) target = ct;
+				if (corridorAhead(l, p->getPositionX(), y, v, ct)) target = ct;
 			}
 			float vest = (y - ST.prevY) / static_cast<float>(T);
 			ST.prevY = y;
@@ -522,9 +622,19 @@ void assistTick(GJBaseGameLayer* l, float dt) {
 	int lvl = CFG.assist[am];
 	bool autoOn = lvl == 2 && canAuto(am);
 	ST.autoWanted = autoOn;
+	bool spamMode = am == A_SHIP || am == A_WAVE;
 
 	driveTick(l, p, dt, autoOn);
 	if (lvl == 1) hintTick(l, p, am);
+
+	ST.bufOn = lvl > 0 && !spamMode;
+	if (!ST.bufOn) {
+		ST.bufTaps = 0;
+		ST.bufSwallowUp = false;
+		if (ST.injDown && !ST.assisting) inject(l, false);
+	} else {
+		bufferTick(l, p, am, autoOn);
+	}
 }
 
 } // namespace
@@ -552,7 +662,20 @@ class $modify(AssistGJBGL, GJBaseGameLayer) {
 		} else {
 			ST.held = false;
 		}
-		if (ST.assisting) return; // swallowed: the assistant is driving
+		if (ST.bufOn) {
+				// input buffer: the tap waits in the queue and is played at the right moment
+				if (down) {
+					if (ST.bufTaps == 0) ST.bufSince = ST.now;
+					if (ST.bufTaps < 3) ST.bufTaps++;
+					ST.bufSwallowUp = true;
+					return;
+				}
+				if (ST.bufSwallowUp) {
+					ST.bufSwallowUp = false;
+					return;
+				}
+			}
+			if (ST.assisting) return; // swallowed: the assistant is driving
 		GJBaseGameLayer::handleButton(down, button, isPlayer1);
 	}
 };
@@ -685,7 +808,8 @@ protected:
 		} else {
 			addNumber(y0, "TPS", &CFG.tps, 1.f, 2000.f);
 
-			addLabel("Input", y0 - 38.f);
+			addNumber(y0 - 114.f, "Buffer ms", &CFG.bufferMs, 0.f, 1000.f);
+				addLabel("Input", y0 - 38.f);
 			auto spr = ButtonSprite::create(inputName(), 110, true, "bigFont.fnt", "GJ_button_04.png", 30.f, 0.5f);
 			auto btn = CCMenuItemExt::createSpriteExtra(spr, [spr](CCObject*) {
 				CFG.input = (CFG.input + 1) % 3;
@@ -711,7 +835,7 @@ protected:
 
 			auto hint = CCLabelBMFont::create("F8, Shift, Ctrl+Shift+F5, Alt+M ...", "chatFont.fnt");
 			hint->setScale(0.55f);
-			hint->setPosition({m_size.width / 2.f, y0 - 104.f});
+			hint->setPosition({m_size.width / 2.f, y0 - 140.f});
 			m_content->addChild(hint);
 #else
 			auto hint = CCLabelBMFont::create("Open this menu with the GMD button in the pause menu", "chatFont.fnt");
