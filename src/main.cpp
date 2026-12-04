@@ -33,7 +33,7 @@ struct Config {
 	bool waveOn = true;
 	float waveCps = 20.f;
 	float waveReq = 10.f;
-	bool waveFollow = true;     // follow the corridor (read blocks / spikes)
+	bool waveFollow = false;    // follow tight corridors (off = straight spam at the starting height)
 
 	bool shipOn = true;
 	float shipCps = 20.f;
@@ -52,7 +52,7 @@ void loadCfg() {
 	CFG.waveOn = m->getSavedValue<bool>("wave-on", true);
 	CFG.waveCps = m->getSavedValue<float>("wave-cps", 20.f);
 	CFG.waveReq = m->getSavedValue<float>("wave-req", 10.f);
-	CFG.waveFollow = m->getSavedValue<bool>("wave-follow", true);
+	CFG.waveFollow = m->getSavedValue<bool>("wave-follow2", false);
 	CFG.shipOn = m->getSavedValue<bool>("ship-on", true);
 	CFG.shipCps = m->getSavedValue<float>("ship-cps", 20.f);
 	CFG.shipReq = m->getSavedValue<float>("ship-req", 10.f);
@@ -73,7 +73,7 @@ void saveCfg() {
 	m->setSavedValue<bool>("wave-on", CFG.waveOn);
 	m->setSavedValue<float>("wave-cps", CFG.waveCps);
 	m->setSavedValue<float>("wave-req", CFG.waveReq);
-	m->setSavedValue<bool>("wave-follow", CFG.waveFollow);
+	m->setSavedValue<bool>("wave-follow2", CFG.waveFollow);
 	m->setSavedValue<bool>("ship-on", CFG.shipOn);
 	m->setSavedValue<float>("ship-cps", CFG.shipCps);
 	m->setSavedValue<float>("ship-req", CFG.shipReq);
@@ -191,6 +191,9 @@ bool corridorTarget(GJBaseGameLayer* l, float px, float py, float v, float& out)
 	float lo0, hi0, lo1, hi1;
 	bool a = gapAt(px, py, lo0, hi0);
 	bool b = gapAt(px + 0.18f * v, py, lo1, hi1);
+	// only tight passages count as a corridor; an open area must not pull the wave around
+	if (a && hi0 - lo0 > 150.f) a = false;
+	if (b && hi1 - lo1 > 150.f) b = false;
 	if (a && b) out = 0.4f * (lo0 + hi0) * 0.5f + 0.6f * (lo1 + hi1) * 0.5f;
 	else if (a) out = (lo0 + hi0) * 0.5f;
 	else if (b) out = (lo1 + hi1) * 0.5f;
@@ -310,7 +313,7 @@ void assistTick(GJBaseGameLayer* l, float dt) {
 			if (p->m_isUpsideDown) u = -u; // flipped gravity: holding moves the wave down
 			ST.duty = std::clamp(0.5f + 0.5f * u, 0.1f, 0.9f);
 			setStatus(fmt::format("Wave {} {:.0f} CPS {}", speedName(p->m_playerSpeed), outCps,
-				follow ? "corridor" : "hold-Y"));
+				follow ? "corridor" : "straight"));
 		} else {
 			// SHIP straight fly: PD + slow integral on the height where the assist started.
 			float vest = (y - ST.prevY) / static_cast<float>(T);
@@ -443,7 +446,7 @@ protected:
 			addToggle(menu, y0, "Enabled", &CFG.waveOn);
 			addNumber(y0 - 38.f, "Cps", &CFG.waveCps, 1.f, 100.f);
 			addNumber(y0 - 76.f, "Req Cps", &CFG.waveReq, 1.f, 100.f);
-			addToggle(menu, y0 - 114.f, "Follow corridor", &CFG.waveFollow);
+			addToggle(menu, y0 - 114.f, "Follow tight gaps", &CFG.waveFollow);
 		} else if (i == 1) {
 			addToggle(menu, y0, "Enabled", &CFG.shipOn);
 			addNumber(y0 - 38.f, "Cps", &CFG.shipCps, 1.f, 100.f);
