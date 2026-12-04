@@ -176,6 +176,7 @@ struct State {
 	double bufOffAt = -1.0;           // when the played tap is released again
 	bool bufSwallowUp = false;        // the matching release of a buffered tap is swallowed
 	GameObject* bufLatch = nullptr;   // obstacle the last tap was played for
+	double bufCooldown = -1.0;        // no new played tap before this time
 
 	// sound hints
 	double lastBeep = -100.0;
@@ -199,6 +200,7 @@ struct State {
 		bufSwallowUp = false;
 		bufOffAt = -1.0;
 		bufLatch = nullptr;
+		bufCooldown = -1.0;
 		phase = 0.0;
 		periodIdx = -1;
 		integ = 0.f;
@@ -410,8 +412,9 @@ void bufferTick(GJBaseGameLayer* l, PlayerObject* p, int am, bool autoOn) {
 	bool pending = ST.bufTaps > 0;
 	bool timedOut = pending && ST.now - ST.bufSince >= CFG.bufferMs / 1000.0;
 	bool fire = false;
-	if (pending) fire = !ahead || timedOut || (ready && obj != ST.bufLatch);
-	else if (autoOn) fire = ready && ahead && obj != ST.bufLatch;
+	bool cooled = ST.now >= ST.bufCooldown;
+	if (pending) fire = cooled && (!ahead || timedOut || ready);
+	else if (autoOn) fire = cooled && ready && ahead;
 
 	if (!fire) {
 		if (pending) setStatus(fmt::format("Buffer {}: holding {} tap", AMODE_NAMES[am], ST.bufTaps));
@@ -422,7 +425,7 @@ void bufferTick(GJBaseGameLayer* l, PlayerObject* p, int am, bool autoOn) {
 		ST.bufTaps--;
 		if (ST.bufTaps > 0) ST.bufSince = ST.now;
 	}
-	if (ahead) ST.bufLatch = obj;
+	ST.bufCooldown = ST.now + 0.18;
 	inject(l, true);
 	ST.bufOffAt = ST.now + 0.06;
 	setStatus(fmt::format("{} {}: tap", pending ? "Buffer" : "Auto", AMODE_NAMES[am]));
@@ -658,11 +661,11 @@ class $modify(AssistGJBGL, GJBaseGameLayer) {
 			ST.lastPress = ST.now;
 			ST.held = true;
 			ST.holdStart = ST.now;
-			if (ST.autoWanted) ST.pauseUntil = ST.now + 0.8; // the player grabs the controls from Auto
+			// Auto: the player may always tap, the mod keeps driving (no pause)
 		} else {
 			ST.held = false;
 		}
-		if (ST.bufOn) {
+		if (ST.bufOn && !ST.autoWanted) {
 				// input buffer: the tap waits in the queue and is played at the right moment
 				if (down) {
 					if (ST.bufTaps == 0) ST.bufSince = ST.now;
@@ -675,7 +678,7 @@ class $modify(AssistGJBGL, GJBaseGameLayer) {
 					return;
 				}
 			}
-			if (ST.assisting) return; // swallowed: the assistant is driving
+			if (ST.assisting && !ST.autoWanted) return; // swallowed: the spam is driving (not in Auto)
 		GJBaseGameLayer::handleButton(down, button, isPlayer1);
 	}
 };
