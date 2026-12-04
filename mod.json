@@ -1,0 +1,12 @@
+{
+	"geode": "5.11.2",
+	"gd": {
+		"win": "2.2081",
+		"android": "2.2081"
+	},
+	"id": "user.gmd-assistant",
+	"name": "GMD Assistant",
+	"version": "v2.0.0",
+	"developer": "user",
+	"description": "Controlled click assistant for Wave and Ship, with a settings menu."
+}
