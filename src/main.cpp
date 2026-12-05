@@ -176,6 +176,7 @@ struct State {
 	double bufOffAt = -1.0;           // when the played tap is released again
 	bool bufSwallowUp = false;        // the matching release of a buffered tap is swallowed
 	GameObject* bufLatch = nullptr;   // obstacle the last tap was played for
+	GameObject* orbLatch = nullptr;    // jump orb the last Auto tap was played for
 	double bufCooldown = -1.0;        // no new played tap before this time
 
 	// sound hints
@@ -201,6 +202,7 @@ struct State {
 		bufOffAt = -1.0;
 		bufLatch = nullptr;
 		bufCooldown = -1.0;
+		orbLatch = nullptr;
 		phase = 0.0;
 		periodIdx = -1;
 		integ = 0.f;
@@ -234,8 +236,31 @@ unsigned g_lvlHazards = 0;
 unsigned g_lvlSolids = 0;
 float g_lvlLength = 0.f;
 
+std::vector<Solid> g_orbs; // jump orbs and rings, sorted by x
+
+// Objects the player activates with a tap (not pads, portals or decoration)
+bool isOrb(GameObjectType t) {
+	switch (t) {
+		case GameObjectType::YellowJumpRing:
+		case GameObjectType::PinkJumpRing:
+		case GameObjectType::RedJumpRing:
+		case GameObjectType::GravityRing:
+		case GameObjectType::GreenRing:
+		case GameObjectType::DropRing:
+		case GameObjectType::CustomRing:
+		case GameObjectType::DashRing:
+		case GameObjectType::GravityDashRing:
+		case GameObjectType::SpiderOrb:
+		case GameObjectType::TeleportOrb:
+			return true;
+		default:
+			return false;
+	}
+}
+
 void clearCache() {
 	g_cache.clear();
+	g_orbs.clear();
 	g_cacheOwner = nullptr;
 	g_cacheCount = 0;
 	g_lvlHazards = 0;
@@ -253,15 +278,18 @@ void ensureCache(GJBaseGameLayer* l) {
 	for (auto o : CCArrayExt<GameObject*>(l->m_objects)) {
 		if (!o) continue;
 		auto t = o->m_objectType;
+		float x = o->getPositionX();
 		if (t == GameObjectType::Solid || t == GameObjectType::Hazard || t == GameObjectType::Slope) {
-			float x = o->getPositionX();
 			g_cache.push_back({o, x});
 			if (t == GameObjectType::Hazard) g_lvlHazards++;
 			else g_lvlSolids++;
 			g_lvlLength = std::max(g_lvlLength, x);
+		} else if (isOrb(t)) {
+			g_orbs.push_back({o, x});
 		}
 	}
 	std::sort(g_cache.begin(), g_cache.end(), [](Solid const& a, Solid const& b) { return a.x < b.x; });
+	std::sort(g_orbs.begin(), g_orbs.end(), [](Solid const& a, Solid const& b) { return a.x < b.x; });
 }
 
 // Free gap (lo..hi) around the wave at column x. false if it is not bounded on both sides.
@@ -376,27 +404,63 @@ char const* speedName(float spd) {
 // A late tap cannot be helped: it is played at once.
 
 // Is this the moment for one tap? ahead = false: nothing in the lane, so the tap can go at once.
-bool readyToTap(PlayerObject* p, int am, bool& ahead, GameObject*& obj) {
+// dist: distance to the nearest obstacle, fireAt: distance at which one tap does its job.
+bool readyToTap(PlayerObject* p, int am, bool& ahead, GameObject*& obj, float& dist, float& fireAt) {
 	float px = p->getPositionX();
 	float py = p->getPositionY();
 	float v = 346.2f * p->m_playerSpeed;
-	float d = 0.f;
+	dist = 0.f;
 	if (am == A_CUBE || am == A_ROBOT) {
-		obj = laneObstacle(px, py, v * 0.9f, 12.f, 24.f, d);
+		obj = laneObstacle(px, py, v * 0.9f, 12.f, 24.f, dist);
 		ahead = obj != nullptr;
 		if (!ahead) return true;
 		auto const& r = obj->getObjectRect();
-		float jumpLen = v * 0.386f;                             // how far one jump carries
-		float w = std::min(r.getMaxX() - r.getMinX(), 60.f);    // obstacle width
-		float dTake = std::max(jumpLen * 0.5f - w * 0.5f, 8.f); // jump peak is over the obstacle
-		return p->m_isOnGround && d <= dTake;
+		float jumpLen = v * 0.386f;                                 // how far one jump carries
+		float w = std::min(r.getMaxX() - r.getMinX(), 60.f);        // obstacle width
+		fireAt = std::max(jumpLen * 0.5f - w * 0.5f, 8.f);          // jump peak is over the obstacle
+		return p->m_isOnGround && dist <= fireAt;
 	}
 	// UFO: a little earlier; Ball / Spider / Swing: one flip
-	float fireAt = am == A_UFO ? 0.2f : 0.15f;
-	obj = laneObstacle(px, py, v * 0.6f, 14.f, 14.f, d);
+	fireAt = v * (am == A_UFO ? 0.2f : 0.15f);
+	obj = laneObstacle(px, py, v * 0.6f, 14.f, 14.f, dist);
 	ahead = obj != nullptr;
 	if (!ahead) return true;
-	return d <= v * fireAt;
+	return dist <= fireAt;
+}
+
+// Jump orb / ring: the tap has to land while the player overlaps it. Returns each orb once.
+bool orbTap(PlayerObject* p, GameObject*& orb) {
+	float px = p->getPositionX();
+	float py = p->getPositionY();
+	float v = 346.2f * p->m_playerSpeed;
+	auto it = std::lower_bound(g_orbs.begin(), g_orbs.end(), px - 80.f,
+		[](Solid const& s, float x) { return s.x < x; });
+	for (; it != g_orbs.end() && it->x <= px + 80.f; ++it) {
+		if (it->obj == ST.orbLatch) continue;
+		auto const& r = it->obj->getObjectRect();
+		if (std::fabs(r.getMidY() - py) > 60.f) continue;
+		float w = r.getMaxX() - r.getMinX();
+		float d = r.getMinX() - (px + 15.f);
+		if (d < -w || d > v * 0.03f + 6.f) continue;
+		orb = it->obj;
+		return true;
+	}
+	return false;
+}
+
+// An "early" tap: an obstacle is ahead but not yet at the right distance. Only these are held;
+// every other tap goes to the game at once.
+bool isEarlyTap(PlayerObject* p, int am) {
+	bool ahead = false;
+	GameObject* obj = nullptr;
+	float dist = 0.f, fireAt = 0.f;
+	bool ready = readyToTap(p, am, ahead, obj, dist, fireAt);
+	return ahead && !ready && dist > fireAt;
+}
+
+bool earlyTapNow(GJBaseGameLayer* l) {
+	auto p = l->m_player1;
+	return p && !p->m_isDead && isEarlyTap(p, currentAMode(p));
 }
 
 void bufferTick(GJBaseGameLayer* l, PlayerObject* p, int am, bool autoOn) {
@@ -406,15 +470,36 @@ void bufferTick(GJBaseGameLayer* l, PlayerObject* p, int am, bool autoOn) {
 	}
 	if (ST.injDown) return;
 
+	bool cooled = ST.now >= ST.bufCooldown;
+	GameObject* orb = nullptr;
+	if (autoOn && cooled && orbTap(p, orb)) {
+		ST.orbLatch = orb;
+		ST.bufCooldown = ST.now + 0.08;
+		inject(l, true);
+		ST.bufOffAt = ST.now + 0.03;
+		setStatus(fmt::format("Auto {}: orb", AMODE_NAMES[am]));
+		return;
+	}
+
 	bool ahead = false;
 	GameObject* obj = nullptr;
-	bool ready = readyToTap(p, am, ahead, obj);
+	float dist = 0.f, fireAt = 0.f;
+	bool ready = readyToTap(p, am, ahead, obj, dist, fireAt);
+	// Ball / UFO / Spider / Swing: one flip per obstacle, otherwise the mod would flip again and again
+	bool fresh = (am == A_CUBE || am == A_ROBOT) || obj != ST.bufLatch;
 	bool pending = ST.bufTaps > 0;
 	bool timedOut = pending && ST.now - ST.bufSince >= CFG.bufferMs / 1000.0;
 	bool fire = false;
-	bool cooled = ST.now >= ST.bufCooldown;
-	if (pending) fire = cooled && (!ahead || timedOut || ready);
-	else if (autoOn) fire = cooled && ready && ahead;
+	if (pending) {
+		if (!ahead) fire = cooled;
+		else if (ready && fresh) fire = cooled;
+		else if (timedOut) {
+			if (fresh) fire = cooled;
+			else ST.bufTaps = 0; // too late for this obstacle: the held tap is dropped
+		}
+	} else if (autoOn) {
+		fire = cooled && ready && ahead && fresh;
+	}
 
 	if (!fire) {
 		if (pending) setStatus(fmt::format("Buffer {}: holding {} tap", AMODE_NAMES[am], ST.bufTaps));
@@ -425,9 +510,10 @@ void bufferTick(GJBaseGameLayer* l, PlayerObject* p, int am, bool autoOn) {
 		ST.bufTaps--;
 		if (ST.bufTaps > 0) ST.bufSince = ST.now;
 	}
-	ST.bufCooldown = ST.now + 0.18;
+	if (ahead && am != A_CUBE && am != A_ROBOT) ST.bufLatch = obj;
+	ST.bufCooldown = ST.now + 0.08;
 	inject(l, true);
-	ST.bufOffAt = ST.now + 0.06;
+	ST.bufOffAt = ST.now + 0.03;
 	setStatus(fmt::format("{} {}: tap", pending ? "Buffer" : "Auto", AMODE_NAMES[am]));
 }
 
@@ -665,7 +751,7 @@ class $modify(AssistGJBGL, GJBaseGameLayer) {
 		} else {
 			ST.held = false;
 		}
-		if (ST.bufOn && !ST.autoWanted) {
+		if (ST.bufOn && !ST.autoWanted && (!down || earlyTapNow(this))) {
 				// input buffer: the tap waits in the queue and is played at the right moment
 				if (down) {
 					if (ST.bufTaps == 0) ST.bufSince = ST.now;
@@ -687,6 +773,7 @@ class $modify(AssistPlayLayer, PlayLayer) {
 	void resetLevel() {
 		ST.reset();
 		PlayLayer::resetLevel();
+			ensureCache(this); // analyse the whole level once, before the first tap
 	}
 
 	void onQuit() {
