@@ -279,9 +279,10 @@ void ensureCache(GJBaseGameLayer* l) {
 		if (!o) continue;
 		auto t = o->m_objectType;
 		float x = o->getPositionX();
-		if (t == GameObjectType::Solid || t == GameObjectType::Hazard || t == GameObjectType::Slope) {
+		if (t == GameObjectType::Solid || t == GameObjectType::Hazard || t == GameObjectType::Slope
+			|| t == GameObjectType::CollisionObject || t == GameObjectType::Breakable || t == GameObjectType::AnimatedHazard) {
 			g_cache.push_back({o, x});
-			if (t == GameObjectType::Hazard) g_lvlHazards++;
+			if (t == GameObjectType::Hazard || t == GameObjectType::AnimatedHazard) g_lvlHazards++;
 			else g_lvlSolids++;
 			g_lvlLength = std::max(g_lvlLength, x);
 		} else if (isOrb(t)) {
@@ -503,7 +504,8 @@ void bufferTick(GJBaseGameLayer* l, PlayerObject* p, int am, bool autoOn) {
 
 	if (!fire) {
 		if (pending) setStatus(fmt::format("Buffer {}: holding {} tap", AMODE_NAMES[am], ST.bufTaps));
-		else if (autoOn) setStatus(fmt::format("Auto {}", AMODE_NAMES[am]));
+		else if (autoOn) setStatus(fmt::format("Auto {}: {} d{:.0f}/{:.0f} ground{}", AMODE_NAMES[am],
+			ahead ? "block" : "free", dist, fireAt, p->m_isOnGround ? 1 : 0));
 		return;
 	}
 	if (pending) {
