@@ -419,7 +419,8 @@ bool readyToTap(PlayerObject* p, int am, bool& ahead, GameObject*& obj, float& d
 		float jumpLen = v * 0.386f;                                 // how far one jump carries
 		float w = std::min(r.getMaxX() - r.getMinX(), 60.f);        // obstacle width
 		fireAt = std::max(jumpLen * 0.5f - w * 0.5f, 8.f);          // jump peak is over the obstacle
-		return p->m_isOnGround && dist <= fireAt;
+		// no ground check: a tap in the air does nothing for the cube, and it jumps as soon as it lands in range
+		return dist <= fireAt;
 	}
 	// UFO: a little earlier; Ball / Spider / Swing: one flip
 	fireAt = v * (am == A_UFO ? 0.2f : 0.15f);
