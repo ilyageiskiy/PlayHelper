@@ -505,8 +505,10 @@ void bufferTick(GJBaseGameLayer* l, PlayerObject* p, int am, bool autoOn) {
 
 	if (!fire) {
 		if (pending) setStatus(fmt::format("Buffer {}: holding {} tap", AMODE_NAMES[am], ST.bufTaps));
-		else if (autoOn) setStatus(fmt::format("Auto {}: {} d{:.0f}/{:.0f} ground{}", AMODE_NAMES[am],
-			ahead ? "block" : "free", dist, fireAt, p->m_isOnGround ? 1 : 0));
+		else if (autoOn) {
+			std::string what = ahead ? fmt::format("id{} type{}", obj->m_objectID, static_cast<int>(obj->m_objectType)) : std::string("free");
+			setStatus(fmt::format("Auto {}: {} d{:.0f}/{:.0f} ground{}", AMODE_NAMES[am], what, dist, fireAt, p->m_isOnGround ? 1 : 0));
+		}
 		return;
 	}
 	if (pending) {
