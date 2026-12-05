@@ -465,61 +465,64 @@ bool earlyTapNow(GJBaseGameLayer* l) {
 	return p && !p->m_isDead && isEarlyTap(p, currentAMode(p));
 }
 
+// Auto plays jump orbs and rings, and only when a block or spike is in the way at this height.
+// Blocks and spikes are left to the player's own taps.
+bool orbNeeded(PlayerObject* p) {
+	float d = 0.f;
+	float v = 346.2f * p->m_playerSpeed;
+	return laneObstacle(p->getPositionX(), p->getPositionY(), v * 0.9f, 12.f, 24.f, d) != nullptr;
+}
+
 void bufferTick(GJBaseGameLayer* l, PlayerObject* p, int am, bool autoOn) {
 	if (ST.bufOffAt >= 0.0 && ST.now >= ST.bufOffAt) {
 		ST.bufOffAt = -1.0;
 		inject(l, false); // the played tap is released again
 	}
+	// orbs have a very short window: no cooldown here, so a nearby tap never makes the mod miss one
+	if (autoOn && !ST.injDown) {
+		GameObject* orb = nullptr;
+		if (orbTap(p, orb) && orbNeeded(p)) {
+			ST.orbLatch = orb;
+			inject(l, true);
+			ST.bufOffAt = ST.now + 0.03;
+			setStatus(fmt::format("Auto {}: orb", AMODE_NAMES[am]));
+			return;
+		}
+	}
 	if (ST.injDown) return;
 
-	bool cooled = ST.now >= ST.bufCooldown;
-	GameObject* orb = nullptr;
-	if (autoOn && cooled && orbTap(p, orb)) {
-		ST.orbLatch = orb;
-		ST.bufCooldown = ST.now + 0.08;
-		inject(l, true);
-		ST.bufOffAt = ST.now + 0.03;
-		setStatus(fmt::format("Auto {}: orb", AMODE_NAMES[am]));
+	if (ST.bufTaps <= 0) {
+		if (autoOn) setStatus(fmt::format("Auto {}: orbs only", AMODE_NAMES[am]));
 		return;
 	}
 
+	// Assist: play one held early tap when the obstacle is at the right distance
+	bool cooled = ST.now >= ST.bufCooldown;
 	bool ahead = false;
 	GameObject* obj = nullptr;
 	float dist = 0.f, fireAt = 0.f;
 	bool ready = readyToTap(p, am, ahead, obj, dist, fireAt);
 	// Ball / UFO / Spider / Swing: one flip per obstacle, otherwise the mod would flip again and again
 	bool fresh = (am == A_CUBE || am == A_ROBOT) || obj != ST.bufLatch;
-	bool pending = ST.bufTaps > 0;
-	bool timedOut = pending && ST.now - ST.bufSince >= CFG.bufferMs / 1000.0;
+	bool timedOut = ST.now - ST.bufSince >= CFG.bufferMs / 1000.0;
 	bool fire = false;
-	if (pending) {
-		if (!ahead) fire = cooled;
-		else if (ready && fresh) fire = cooled;
-		else if (timedOut) {
-			if (fresh) fire = cooled;
-			else ST.bufTaps = 0; // too late for this obstacle: the held tap is dropped
-		}
-	} else if (autoOn) {
-		fire = cooled && ready && ahead && fresh;
+	if (!ahead) fire = cooled;
+	else if (ready && fresh) fire = cooled;
+	else if (timedOut) {
+		if (fresh) fire = cooled;
+		else ST.bufTaps = 0; // too late for this obstacle: the held tap is dropped
 	}
-
 	if (!fire) {
-		if (pending) setStatus(fmt::format("Buffer {}: holding {} tap", AMODE_NAMES[am], ST.bufTaps));
-		else if (autoOn) {
-			std::string what = ahead ? fmt::format("id{} type{}", obj->m_objectID, static_cast<int>(obj->m_objectType)) : std::string("free");
-			setStatus(fmt::format("Auto {}: {} d{:.0f}/{:.0f} ground{}", AMODE_NAMES[am], what, dist, fireAt, p->m_isOnGround ? 1 : 0));
-		}
+		setStatus(fmt::format("Buffer {}: holding {} tap", AMODE_NAMES[am], ST.bufTaps));
 		return;
 	}
-	if (pending) {
-		ST.bufTaps--;
-		if (ST.bufTaps > 0) ST.bufSince = ST.now;
-	}
+	ST.bufTaps--;
+	if (ST.bufTaps > 0) ST.bufSince = ST.now;
 	if (ahead && am != A_CUBE && am != A_ROBOT) ST.bufLatch = obj;
 	ST.bufCooldown = ST.now + 0.08;
 	inject(l, true);
 	ST.bufOffAt = ST.now + 0.03;
-	setStatus(fmt::format("{} {}: tap", pending ? "Buffer" : "Auto", AMODE_NAMES[am]));
+	setStatus(fmt::format("Buffer {}: tap", AMODE_NAMES[am]));
 }
 
 // ============================ Sound hints (Assist) ============================
