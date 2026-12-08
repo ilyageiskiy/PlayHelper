@@ -179,6 +179,16 @@ struct State {
 	GameObject* orbLatch = nullptr;    // jump orb the last Auto tap was played for
 	double bufCooldown = -1.0;        // no new played tap before this time
 
+	// trajectory planner (Auto)
+	float dt = 1.f / 240.f;           // last physics step
+	float py1 = 0.f, py2 = 0.f;       // player y one and two steps ago
+	int havePy = 0;                   // how many of them are valid
+	float floorN = 1e9f, floorF = 1e9f; // lowest floor seen (normal / upside down gravity)
+	float ufoG = 2700.f;              // UFO gravity (units/s^2), learned while playing
+	float ufoV0 = 520.f;              // UFO speed right after a tap (units/s), learned
+	double lastPressAny = -100.0;     // last button press, real or injected
+	std::string planNote;             // what the planner sees (shown in the status)
+
 	// sound hints
 	double lastBeep = -100.0;
 	int hintDir = 0;
@@ -203,6 +213,10 @@ struct State {
 		bufLatch = nullptr;
 		bufCooldown = -1.0;
 		orbLatch = nullptr;
+		havePy = 0;
+		floorN = 1e9f;
+		floorF = 1e9f;
+		planNote.clear();
 		phase = 0.0;
 		periodIdx = -1;
 		integ = 0.f;
@@ -375,6 +389,7 @@ void sendButton(GJBaseGameLayer* l, bool down, bool player1) {
 void inject(GJBaseGameLayer* l, bool down) {
 	if (ST.injDown == down) return;
 	ST.injDown = down;
+	if (down) ST.lastPressAny = ST.now;
 	bool dual = l->m_gameState.m_isDualMode;
 	if (CFG.input != 1 || !dual) sendButton(l, down, true);
 	if (CFG.input != 0 && dual) sendButton(l, down, false);
@@ -403,6 +418,273 @@ char const* speedName(float spd) {
 // ============================ Input buffer (Assist / Auto for Cube, Robot, UFO, Ball, Spider, Swing) ============================
 // An early tap is held and played when the obstacle reaches the right distance.
 // A late tap cannot be helped: it is played at once.
+
+// ============================ Trajectory planner (Auto: Cube, Robot, UFO, Spider) ============================
+// A small simulation of the player against the indexed level, run on every physics step.
+//  - Cube / Robot: jump physics (known constants). The jump is played at the latest safe moment.
+//  - UFO: gravity and tap speed are learned from the player's own movement; tap at the latest safe moment.
+//  - Spider: flips to the opposite surface of the corridor when the current side is blocked.
+// Everything is mirrored in y when the gravity is upside down.
+
+struct NearBox {
+	float x0, y0, x1, y1;
+	bool hazard;
+};
+std::vector<NearBox> g_near;
+
+// World rect of an object. getObjectRect() when it looks sane, otherwise position + size.
+void objRect(GameObject* o, float& x0, float& y0, float& x1, float& y1) {
+	auto const& r = o->getObjectRect();
+	float px = o->getPositionX();
+	float py = o->getPositionY();
+	float w = r.getMaxX() - r.getMinX();
+	float h = r.getMaxY() - r.getMinY();
+	bool sane = w >= 2.f && h >= 2.f && w < 400.f && h < 400.f
+		&& std::fabs(r.getMidX() - px) < 90.f && std::fabs(r.getMidY() - py) < 90.f;
+	if (sane) {
+		x0 = r.getMinX();
+		y0 = r.getMinY();
+		x1 = r.getMaxX();
+		y1 = r.getMaxY();
+		return;
+	}
+	auto cs = o->getContentSize();
+	float sw = std::max(4.f, cs.width * std::fabs(o->getScaleX()));
+	float sh = std::max(4.f, cs.height * std::fabs(o->getScaleY()));
+	x0 = px - sw * 0.5f;
+	x1 = px + sw * 0.5f;
+	y0 = py - sh * 0.5f;
+	y1 = py + sh * 0.5f;
+}
+
+void gatherNear(float x, float span, bool flip) {
+	g_near.clear();
+	auto it = std::lower_bound(g_cache.begin(), g_cache.end(), x - 140.f,
+		[](Solid const& s, float xv) { return s.x < xv; });
+	for (; it != g_cache.end() && it->x <= x + span + 140.f; ++it) {
+		NearBox b;
+		objRect(it->obj, b.x0, b.y0, b.x1, b.y1);
+		auto ot = it->obj->m_objectType;
+		b.hazard = ot == GameObjectType::Hazard || ot == GameObjectType::AnimatedHazard;
+		if (flip) {
+			float t0 = -b.y1;
+			b.y1 = -b.y0;
+			b.y0 = t0;
+		}
+		g_near.push_back(b);
+	}
+}
+
+struct SimCfg {
+	float v = 311.6f;          // horizontal speed (units/s)
+	float g = 3449.5f;         // gravity (units/s^2, pulls down in the mirrored frame)
+	float v0 = 670.8f;         // jump / tap speed (units/s)
+	float floorTop = -1e9f;    // top of the floor surface
+	float half = 14.f;         // half size of the player against solids
+	float hhalf = 9.f;         // half size of the player against hazards
+	float horizon = 0.6f;      // seconds to look ahead
+};
+
+struct SimRes {
+	bool crash = false;
+	bool landed = false;
+	float tc = 0.f;            // time of the crash
+};
+
+// Cube (ufo = false: the jump needs the ground) and UFO (ufo = true: a tap works any time).
+SimRes simBallistic(SimCfg const& c, float x, float y, float vy, bool grounded, bool doAct, float actAt, bool ufo) {
+	const float dt = 1.f / 240.f;
+	SimRes res;
+	bool acted = !doAct;
+	bool jumped = false;
+	int steps = static_cast<int>(c.horizon / dt);
+	for (int i = 0; i < steps; i++) {
+		float t = i * dt;
+		if (!acted && t >= actAt && (ufo || grounded)) {
+			vy = c.v0;
+			acted = true;
+			jumped = true;
+			grounded = false;
+		}
+		x += c.v * dt;
+		vy -= c.g * dt;
+		y += vy * dt;
+		bool onSomething = false;
+		if (y - c.half <= c.floorTop && vy <= 0.f) {
+			y = c.floorTop + c.half;
+			vy = 0.f;
+			onSomething = true;
+		}
+		for (auto const& b : g_near) {
+			if (x + c.half <= b.x0 || x - c.half >= b.x1) continue;
+			if (b.hazard) {
+				if (x + c.hhalf > b.x0 && x - c.hhalf < b.x1 && y + c.hhalf > b.y0 && y - c.hhalf < b.y1) {
+					res.crash = true;
+					res.tc = t;
+					return res;
+				}
+				continue;
+			}
+			if (y + c.half <= b.y0 || y - c.half >= b.y1) continue;
+			float penTop = b.y1 - (y - c.half);
+			float penBot = (y + c.half) - b.y0;
+			if (penTop <= penBot && penTop < 9.f && vy <= 0.f) {
+				y = b.y1 + c.half;
+				vy = 0.f;
+				onSomething = true;
+			} else if (penBot < penTop && penBot < 9.f && vy > 0.f) {
+				y = b.y0 - c.half;
+				vy = 0.f;
+			} else {
+				res.crash = true;
+				res.tc = t;
+				return res;
+			}
+		}
+		grounded = onSomething;
+		if (jumped && grounded && !ufo) {
+			res.landed = true;
+			return res;
+		}
+	}
+	return res;
+}
+
+// Spider: runs along one surface at constant y.
+SimRes simRun(SimCfg const& c, float x, float y, float horizon) {
+	const float dt = 1.f / 240.f;
+	SimRes res;
+	int steps = static_cast<int>(horizon / dt);
+	for (int i = 0; i < steps; i++) {
+		float t = i * dt;
+		x += c.v * dt;
+		for (auto const& b : g_near) {
+			if (x + c.half <= b.x0 + 2.f || x - c.half >= b.x1 - 2.f) continue;
+			bool hit;
+			if (b.hazard) hit = x + c.hhalf > b.x0 && x - c.hhalf < b.x1 && y + c.hhalf > b.y0 && y - c.hhalf < b.y1;
+			else hit = y + c.half > b.y0 + 3.f && y - c.half < b.y1 - 3.f;
+			if (hit) {
+				res.crash = true;
+				res.tc = t;
+				return res;
+			}
+		}
+	}
+	return res;
+}
+
+// 1 = tap now, 0 = no tap
+int planCube(GJBaseGameLayer* l, PlayerObject* p, int am) {
+	(void)l;
+	bool flip = p->m_isUpsideDown;
+	float s = flip ? -1.f : 1.f;
+	float x = p->getPositionX();
+	float y = s * p->getPositionY();
+	float vy = ST.havePy > 0 ? s * (p->getPositionY() - ST.py1) / ST.dt : 0.f;
+	bool grounded = p->m_isOnGround || std::fabs(vy) < 6.f;
+	if (!grounded) {
+		ST.planNote = "in the air";
+		return 0;
+	}
+	float& fl = flip ? ST.floorF : ST.floorN;
+	fl = std::min(fl, y - 14.f);
+
+	SimCfg c;
+	c.v = 346.2f * p->m_playerSpeed;
+	c.v0 = am == A_ROBOT ? 560.f : 670.8f;   // robot: approximate
+	c.floorTop = fl;
+	c.horizon = 0.6f;
+	gatherNear(x, c.v * c.horizon + 60.f, flip);
+
+	SimRes st = simBallistic(c, x, y, 0.f, true, false, 0.f, false);
+	if (!st.crash) {
+		ST.planNote = "clear";
+		return 0;
+	}
+	SimRes jn = simBallistic(c, x, y, 0.f, true, true, 0.f, false);
+	SimRes jl = simBallistic(c, x, y, 0.f, true, true, 0.025f, false);
+	ST.planNote = fmt::format("danger {:.0f} ms", st.tc * 1000.f);
+	if (!jn.crash && jl.crash) return 1;        // latest safe moment
+	if (jn.crash && st.tc < 0.03f) return 1;    // last chance
+	return 0;
+}
+
+int planUfo(GJBaseGameLayer* l, PlayerObject* p) {
+	(void)l;
+	bool flip = p->m_isUpsideDown;
+	float s = flip ? -1.f : 1.f;
+	float x = p->getPositionX();
+	float yr = p->getPositionY();
+	float y = s * yr;
+	float vy = ST.havePy > 0 ? s * (yr - ST.py1) / ST.dt : 0.f;
+
+	SimCfg c;
+	c.v = 346.2f * p->m_playerSpeed;
+	c.g = ST.ufoG;
+	c.v0 = ST.ufoV0;
+	c.horizon = 0.5f;
+	float& fl = flip ? ST.floorF : ST.floorN;
+	if (ST.havePy > 1 && std::fabs(vy) < 6.f) fl = std::min(fl, y - 14.f);
+	float lo, hi;
+	if (gapAt(x, yr, lo, hi)) c.floorTop = flip ? -hi : lo;
+	else c.floorTop = fl < 1e8f ? fl : y - 150.f;
+	gatherNear(x, c.v * c.horizon + 60.f, flip);
+
+	SimRes st = simBallistic(c, x, y, vy, false, false, 0.f, true);
+	if (!st.crash) {
+		ST.planNote = "clear";
+		return 0;
+	}
+	SimRes tn = simBallistic(c, x, y, vy, false, true, 0.f, true);
+	SimRes tl = simBallistic(c, x, y, vy, false, true, 0.025f, true);
+	ST.planNote = fmt::format("danger {:.0f} ms", st.tc * 1000.f);
+	if (!tn.crash && tl.crash) return 1;
+	if (tn.crash && st.tc < 0.03f) return 1;
+	return 0;
+}
+
+// -1 = no corridor around the spider (the distance rule takes over)
+int planSpider(GJBaseGameLayer* l, PlayerObject* p) {
+	(void)l;
+	float x = p->getPositionX();
+	float y = p->getPositionY();
+	float lo, hi;
+	if (!gapAt(x, y, lo, hi)) {
+		ST.planNote = "no corridor";
+		return -1;
+	}
+	SimCfg c;
+	c.v = 346.2f * p->m_playerSpeed;
+	c.half = 14.f;
+	gatherNear(x, c.v * 0.5f + 60.f, false);
+	SimRes st = simRun(c, x, y, 0.5f);
+	if (!st.crash) {
+		ST.planNote = "clear";
+		return 0;
+	}
+	float yN = (y - lo < hi - y) ? hi - c.half : lo + c.half;   // the opposite surface
+	SimRes fn = simRun(c, x, yN, 0.5f);
+	ST.planNote = fmt::format("danger {:.0f} ms", st.tc * 1000.f);
+	if (fn.crash) return 0;
+	return st.tc <= 0.08f ? 1 : 0;
+}
+
+// Learns the UFO's gravity and tap speed from its own movement (positions only, so no unit guessing).
+void learnUfo(PlayerObject* p) {
+	if (ST.havePy < 3) return;
+	float s = p->m_isUpsideDown ? -1.f : 1.f;
+	float y0 = s * p->getPositionY();
+	float y1 = s * ST.py1;
+	float y2 = s * ST.py2;
+	float vpos = (y0 - y1) / ST.dt;
+	float acc = (y0 - 2.f * y1 + y2) / (ST.dt * ST.dt);
+	double since = ST.now - ST.lastPressAny;
+	if (since <= 1.6 * ST.dt) {
+		if (vpos > 250.f && vpos < 1100.f) ST.ufoV0 = 0.8f * ST.ufoV0 + 0.2f * (vpos + ST.ufoG * ST.dt);
+	} else if (since > 0.12 && acc < -800.f && acc > -9000.f) {
+		ST.ufoG = 0.95f * ST.ufoG + 0.05f * (-acc);
+	}
+}
 
 // Is this the moment for one tap? ahead = false: nothing in the lane, so the tap can go at once.
 // dist: distance to the nearest obstacle, fireAt: distance at which one tap does its job.
@@ -440,10 +722,11 @@ bool orbTap(PlayerObject* p, GameObject*& orb) {
 	for (; it != g_orbs.end() && it->x <= px + 80.f; ++it) {
 		if (it->obj == ST.orbLatch) continue;
 		auto const& r = it->obj->getObjectRect();
-		if (std::fabs(r.getMidY() - py) > 60.f) continue;
+		if (std::fabs(r.getMidY() - py) > 45.f) continue;
 		float w = r.getMaxX() - r.getMinX();
 		float d = r.getMinX() - (px + 15.f);
-		if (d < -w || d > v * 0.03f + 6.f) continue;
+		if (d > -1.f || d < -w) continue; // press while the player overlaps the orb
+		(void)v;
 		orb = it->obj;
 		return true;
 	}
@@ -466,11 +749,26 @@ bool earlyTapNow(GJBaseGameLayer* l) {
 }
 
 // Auto plays jump orbs and rings, and only when a block or spike is in the way at this height.
-// Blocks and spikes are left to the player's own taps.
 bool orbNeeded(PlayerObject* p) {
 	float d = 0.f;
 	float v = 346.2f * p->m_playerSpeed;
 	return laneObstacle(p->getPositionX(), p->getPositionY(), v * 0.9f, 12.f, 24.f, d) != nullptr;
+}
+
+// 1 = tap now, 0 = no tap, -1 = no planner for this mode
+int autoPlan(GJBaseGameLayer* l, PlayerObject* p, int am) {
+	switch (am) {
+		case A_CUBE:
+		case A_ROBOT: return planCube(l, p, am);
+		case A_UFO: return planUfo(l, p);
+		case A_SPIDER: return planSpider(l, p);
+		default: return -1;
+	}
+}
+
+void tapNow(GJBaseGameLayer* l, double hold) {
+	inject(l, true);
+	ST.bufOffAt = ST.now + hold;
 }
 
 void bufferTick(GJBaseGameLayer* l, PlayerObject* p, int am, bool autoOn) {
@@ -478,23 +776,45 @@ void bufferTick(GJBaseGameLayer* l, PlayerObject* p, int am, bool autoOn) {
 		ST.bufOffAt = -1.0;
 		inject(l, false); // the played tap is released again
 	}
-	// orbs have a very short window: no cooldown here, so a nearby tap never makes the mod miss one
 	if (autoOn && !ST.injDown) {
+		// orbs have a very short window: no cooldown here
 		GameObject* orb = nullptr;
 		if (orbTap(p, orb) && orbNeeded(p)) {
 			ST.orbLatch = orb;
-			inject(l, true);
-			ST.bufOffAt = ST.now + 0.03;
+			tapNow(l, 0.08);
 			setStatus(fmt::format("Auto {}: orb", AMODE_NAMES[am]));
 			return;
+		}
+		if (ST.now >= ST.bufCooldown) {
+			int dec = autoPlan(l, p, am);
+			if (dec == 1) {
+				ST.bufCooldown = ST.now + 0.06;
+				tapNow(l, 0.03);
+				setStatus(fmt::format("Auto {}: tap ({})", AMODE_NAMES[am], ST.planNote));
+				return;
+			}
+			if (dec == 0) {
+				setStatus(fmt::format("Auto {}: {}", AMODE_NAMES[am], ST.planNote));
+			} else {
+				// Ball / Swing (and Spider without a corridor): distance rule
+				bool ahead = false;
+				GameObject* obj = nullptr;
+				float dist = 0.f, fireAt = 0.f;
+				bool ready = readyToTap(p, am, ahead, obj, dist, fireAt);
+				if (ready && ahead && obj != ST.bufLatch) {
+					ST.bufLatch = obj;
+					ST.bufCooldown = ST.now + 0.08;
+					tapNow(l, 0.03);
+					setStatus(fmt::format("Auto {}: tap", AMODE_NAMES[am]));
+					return;
+				}
+				setStatus(fmt::format("Auto {}: waiting", AMODE_NAMES[am]));
+			}
 		}
 	}
 	if (ST.injDown) return;
 
-	if (ST.bufTaps <= 0) {
-		if (autoOn) setStatus(fmt::format("Auto {}: orbs only", AMODE_NAMES[am]));
-		return;
-	}
+	if (ST.bufTaps <= 0) return;
 
 	// Assist: play one held early tap when the obstacle is at the right distance
 	bool cooled = ST.now >= ST.bufCooldown;
@@ -520,8 +840,7 @@ void bufferTick(GJBaseGameLayer* l, PlayerObject* p, int am, bool autoOn) {
 	if (ST.bufTaps > 0) ST.bufSince = ST.now;
 	if (ahead && am != A_CUBE && am != A_ROBOT) ST.bufLatch = obj;
 	ST.bufCooldown = ST.now + 0.08;
-	inject(l, true);
-	ST.bufOffAt = ST.now + 0.03;
+	tapNow(l, 0.03);
 	setStatus(fmt::format("Buffer {}: tap", AMODE_NAMES[am]));
 }
 
@@ -794,6 +1113,7 @@ void assistTick(GJBaseGameLayer* l, float dt) {
 
 	auto p = l->m_player1;
 	if (!p || p->m_isDead || dt <= 0.f) {
+		ST.havePy = 0;
 		ST.autoWanted = false;
 		stopAssist(l, "Idle");
 		return;
@@ -802,6 +1122,8 @@ void assistTick(GJBaseGameLayer* l, float dt) {
 
 	int am = currentAMode(p);
 	int lvl = CFG.assist[am];
+	ST.dt = dt;
+	if (am == A_UFO) learnUfo(p);
 	bool autoOn = lvl == 2 && canAuto(am);
 	ST.autoWanted = autoOn;
 	bool spamMode = am == A_SHIP || am == A_WAVE;
@@ -817,6 +1139,9 @@ void assistTick(GJBaseGameLayer* l, float dt) {
 	} else {
 		bufferTick(l, p, am, autoOn);
 	}
+	ST.py2 = ST.py1;
+	ST.py1 = p->getPositionY();
+	if (ST.havePy < 1000) ST.havePy++;
 }
 
 } // namespace
@@ -838,6 +1163,7 @@ class $modify(AssistGJBGL, GJBaseGameLayer) {
 		if (down) {
 			ST.presses.push_back(ST.now);
 			ST.lastPress = ST.now;
+				ST.lastPressAny = ST.now;
 			ST.held = true;
 			ST.holdStart = ST.now;
 			// Auto: the player may always tap, the mod keeps driving (no pause)
