@@ -592,6 +592,86 @@ void hintTick(GJBaseGameLayer* l, PlayerObject* p, int am) {
 	}
 }
 
+// ============================ Wave planner (Auto) ============================
+// Plans how long the button is held in each click period, so the wave stays in free space over the
+// next stretch of the level. Works in mirrored y when the wave is upside down.
+
+struct WaveIv {
+	float a, b;
+};
+
+float planWaveDuty(GJBaseGameLayer* l, PlayerObject* pl, float T, int H) {
+	ensureCache(l);
+	float x = pl->getPositionX();
+	float y = pl->getPositionY();
+	float v = 346.2f * pl->m_playerSpeed;     // wave moves 45 degrees: same speed up and along
+	bool flip = pl->m_isUpsideDown;
+	if (flip) y = -y;
+	float span = v * H * T;
+	float R = span + 10.f;
+	const float half = 5.f;                    // wave hitbox half size
+	const float A_HARD = half + 4.f;
+	const float A_SOFT = A_HARD + 12.f;
+
+	// solids and hazards for each click period, from the level index
+	std::vector<std::vector<WaveIv>> hard(H), soft(H);
+	auto it = std::lower_bound(g_cache.begin(), g_cache.end(), x - 120.f,
+		[](Solid const& s, float xv) { return s.x < xv; });
+	for (; it != g_cache.end() && it->x <= x + span + 160.f; ++it) {
+		auto const& r = it->obj->getObjectRect();
+		float x0 = r.getMinX(), x1 = r.getMaxX();
+		float y0 = r.getMinY(), y1 = r.getMaxY();
+		if (flip) {
+			float t = -y1;
+			y1 = -y0;
+			y0 = t;
+		}
+		for (int p = 0; p < H; p++) {
+			float xs = x + v * p * T;
+			float xe = xs + v * T;
+			if (x1 + A_SOFT < xs || x0 - A_SOFT > xe) continue;
+			if (!(x1 + A_HARD < xs || x0 - A_HARD > xe)) hard[p].push_back({y0 - A_HARD, y1 + A_HARD});
+			soft[p].push_back({y0 - A_SOFT, y1 + A_SOFT});
+		}
+	}
+
+	// backward dynamic programming over a grid of wave heights
+	static const float CTRL[7] = {-1.f, -0.67f, -0.33f, 0.f, 0.33f, 0.67f, 1.f};
+	const float RES = 2.f;
+	int n = static_cast<int>(2.f * R / RES) + 1;
+	float ybase = y - R;
+	int j0 = static_cast<int>(std::lround((y - ybase) / RES));
+	std::vector<float> V(n, 0.f), NV(n, 0.f);
+	int firstU = 3;
+	for (int p = H - 1; p >= 0; p--) {
+		for (int j = 0; j < n; j++) {
+			float yj = ybase + j * RES;
+			float best = 1e18f;
+			int bestU = 3;
+			for (int k = 0; k < 7; k++) {
+				float d = std::clamp(0.5f + 0.5f * CTRL[k], 0.f, 1.f);
+				float yend = yj + (2.f * d - 1.f) * v * T;
+				float lo = std::min(yj, yend);
+				float hi = std::max(yj + d * v * T, yend);
+				float c = 0.f;
+				for (auto const& w : hard[p]) if (hi >= w.a && lo <= w.b) { c += 1e4f; break; }
+				for (auto const& w : soft[p]) if (hi >= w.a && lo <= w.b) { c += 30.f; break; }
+				c += 0.04f * std::fabs(yend - y) + 1.5f * std::fabs(CTRL[k]);
+				int jn = std::clamp(static_cast<int>(std::lround((yend - ybase) / RES)), 0, n - 1);
+				c += V[jn];
+				if (c < best) {
+					best = c;
+					bestU = k;
+				}
+			}
+			NV[j] = best;
+			if (p == 0 && j == j0) firstU = bestU;
+		}
+		std::swap(V, NV);
+	}
+	return std::clamp(0.5f + 0.5f * CTRL[firstU], 0.f, 1.f);
+}
+
 // ============================ The assistant (spam / Auto) ============================
 
 void driveTick(GJBaseGameLayer* l, PlayerObject* p, float dt, bool autoOn) {
@@ -664,7 +744,12 @@ void driveTick(GJBaseGameLayer* l, PlayerObject* p, float dt, bool autoOn) {
 		float y = p->getPositionY();
 		float v = 346.2f * p->m_playerSpeed; // horizontal speed in units/s (wave: same vertically)
 
-		if (mode == 1) {
+		if (mode == 1 && autoOn) {
+				// Auto: the hold time of this click period is planned from the level (see planWaveDuty)
+				int H = static_cast<int>(std::clamp(std::round(0.5 / T), 4.0, 12.0));
+				ST.duty = planWaveDuty(l, p, static_cast<float>(T), H);
+				setStatus(fmt::format("Auto Wave {} {:.0f} CPS planned", speedName(p->m_playerSpeed), outCps));
+			} else if (mode == 1) {
 			// WAVE: fixed click rate; the hold/release ratio of every period is chosen so the
 			// net vertical movement of that period points at the middle of the free gap.
 			float target = ST.targetY;
